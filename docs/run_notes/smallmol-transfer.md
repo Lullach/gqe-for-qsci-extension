@@ -190,6 +190,56 @@ they are less noisy. Seed spread at beta 8-13.3 is large for gpt2-small and dag-
   0.5 + 0.02 per epoch was set for 100-epoch runs, where it ends at 2.5. The H-chain run
   (540 epochs, beta 11.3 at the end) probably suffered from the same thing.
 
+## Capped beta ramp (job 251098, 2026-11-19)
+
+Same transfer runs with beta ramped 0.5 -> 4.0 instead of 0.5 -> 13.3
+(`configs/experiment/smallmol_*_beta4.yaml`), all three models, 5 seeds; final
+checkpoints re-sampled with `hpc/eval_checkpoint_beta.py` (data in
+`scratch/beta_eval_b4/`, summary `scratch/explore_beta4.py`).
+
+**The zero-shot decline during training is still there.** Mean of the best circuit
+over the 6 test geometries (mHa), first pass (epoch 79) -> last pass (639):
+
+| model | ramp to 13.3 | ramp to 4 |
+|---|---|---|
+| gpt2-small | 33.4 -> 48.0 | 32.6 -> 49.0 |
+| dag-gnn | 50.4 -> 89.4 | 41.9 -> 94.7 |
+| diff-gnn | 39.4 -> 37.2 | 33.1 -> 39.3 |
+
+Training molecules are unaffected (mean over the 8 with correct references: 27-33 mHa
+in both).
+
+Final policies re-sampled at a FIXED beta, mean over the 6 test geometries (mHa):
+
+| model | trained to | beta 1 | beta 2 | beta 4 |
+|---|---|---|---|---|
+| gpt2-small | 13.3 | 52.3 | 39.6 | - |
+| | 4 | 38.6 | 40.3 | - |
+| dag-gnn | 13.3 | 64.3 | 58.4 | - |
+| | 4 | 47.0 | 46.0 | - |
+| diff-gnn | 13.3 | 27.9 | 28.9 | - |
+| | 4 | 31.5 | 34.9 | - |
+
+(Per-geometry values in `scratch/explore_beta4.py` output, section D.)
+
+Reading:
+
+- **The decline follows the sampling beta, not the training schedule.** The zero-shot
+  passes are sampled at whatever beta training has reached. In the capped run that still
+  rises from ~0.9 to 4, and at beta 4 the DAG GNN is already far worse than at 1-2 (N2 at
+  2.50 A: 54 at beta 2, 121 at beta 4, 244 at beta 13.3). So capping at 4 was not low
+  enough to remove it; the pass curve mostly measures beta.
+- **Capping helped the DAG GNN's policy itself**: at beta 1-2 it is 12-17 mHa better than
+  the uncapped one (N2 2.50: 54 vs 98 at beta 2). For gpt2-small it is mixed (better at
+  beta 1, the same at beta 2), and diff-gnn is slightly worse (28-29 -> 32-35). All within
+  roughly one seed standard deviation, so only the DAG GNN difference is clear.
+- **Practical consequence:** evaluate zero-shot at a fixed, low beta (1-2), separate from
+  the training schedule, instead of at the current training beta. With that, the best
+  transfer model is diff-gnn (~28 mHa mean over the test set), then gpt2-small (~39) and
+  dag-gnn (~46).
+- The single-pass numbers are noisy (seed std up to 350 mHa on the last dag-gnn pass at
+  N2 2.50 A); the re-sampled ones (50 circuits per point) are the ones to quote.
+
 ## Wrong CASCI references for 8 of the 16 training geometries
 
 `PySCFMolecule.compute_casci` (molecule.py, core) calls the CASCI FCI solver for one root.
