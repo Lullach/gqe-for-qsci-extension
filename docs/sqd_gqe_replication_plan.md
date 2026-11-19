@@ -43,6 +43,27 @@ The three findings that drive everything below:
    runs give 5.6-14.3 mHa, because noise spreads shots into singles and doubles
    that the recovery then exploits.
 
+### Companion note
+
+`docs/run_notes/2611.13755-recovery-cost.md` (written in a parallel fork from
+their released per-iteration histories) establishes two things that change the
+budget here:
+
+- **24 of their 25 recovery iterations buy a median of 0.00 mHa.** 79 of 95 runs
+  are within 1 mHa of their final energy after a *single* iteration, and the
+  histories are non-monotonic in 94/95 runs — they keep the best draw. So run
+  recovery at **1-3 iterations**, not 25, and treat 25 as a final check only.
+  That is a ~25x cost cut before anything else is optimised.
+- One recovery at their settings is ~8 GPU-hours; the full inference campaign is
+  ~3,000. Confirms the laptop is limited to the S tiers.
+
+**Two different S-tier experiments — do not conflate them.** At *full* coverage
+(D >= 1,820) the S tier reproduces their own answer cheaply, which is the right
+setting for the no-repair control. At *restricted* coverage (D ~ 150, section 4
+below) it becomes a scale model of the 46-qubit regime, which is the right
+setting for comparing seeds. The companion note argues the first; this document
+argues the second; both are needed.
+
 ## 2. What they released
 
 Code and data: **https://github.com/kunalroy332/sqd-gqe** (Apache-2.0, ~262 MB
@@ -113,14 +134,18 @@ opening the JSON rather than trusting the name.
    coverage — i.e. is the quantum sample doing anything?
 3. **The no-circuit policy** (`direct_qsci`), re-tested in this setting. Train
    against the one-shot energy (`recover_iterations=0`) and apply recovery only
-   at evaluation; training against a 25-iteration recovery is 25,000
-   diagonalisations per run and is not laptop work.
+   at evaluation. Note the companion note's finding makes an in-the-loop variant
+   plausible after all: at 1 recovery iteration the reward costs 1 extra
+   diagonalisation per sample, not 25, so `recover_iterations=1` during training
+   is worth timing before ruling it out.
 
 ## 6. Before planning the sweep
 
 Measure one CPU recovery at D = 150 and at D = 500 on SnOH3-me S and record the
-wall time. Every cost estimate above is inferred from dimensions, not measured,
-and the diagonalisation cost decides whether step 1 is an afternoon or a week.
+wall time, at 1 iteration and at 25. Every cost estimate here is inferred from
+dimensions, not measured, and the diagonalisation cost decides whether step 1 is
+an afternoon or a week. The 1-vs-25 comparison also re-tests the companion
+note's finding on our own data rather than on their histories.
 
 ## 7. Caveats to carry into any write-up
 
