@@ -140,10 +140,12 @@ class Factory:
         match loss_fn_name:
             case "grpo":
                 assert cfg.trainer.batch_size == cfg.trainer.num_samples, "batch_size must be equal to num_samples for GRPO training"
-                return GRPOLoss(cfg.trainer.loss.clip_grpo_low, cfg.trainer.loss.clip_grpo_high)
+                return GRPOLoss(cfg.trainer.loss.clip_grpo_low, cfg.trainer.loss.clip_grpo_high,
+                                cfg.trainer.loss.get("clip_winner", False))   # CLAUDE
             case "gspo":
                 assert cfg.trainer.batch_size == cfg.trainer.num_samples, "batch_size must be equal to num_samples for GSPO training"
-                return GSPOLoss(cfg.trainer.loss.clip_gspo_low, cfg.trainer.loss.clip_gspo_high)
+                return GSPOLoss(cfg.trainer.loss.clip_gspo_low, cfg.trainer.loss.clip_gspo_high,
+                                cfg.trainer.loss.get("clip_winner", False))   # CLAUDE
             case _:
                 raise ValueError(f"Unknown loss function name: {loss_fn_name}")
     

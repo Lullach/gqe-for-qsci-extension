@@ -1,0 +1,58 @@
+# @package _global_
+# ACCURACY CHECK, December 2026 (single molecule, everything recent switched on):
+# symmetry=True, constant beta = 1, coverage 0.25, 10k shots, 100 epochs, 5 seeds.
+# Setting "new": full excitation generators at pi/8.
+# The three settings (new: excitation pi/8 L=8; oldmatch: fragments CCSD L=128; old:
+# fragments CCSD L=15) differ ONLY in gate type, angle and L. Compiled CNOTs per gate,
+# symmetric pools: fragments ~5.8, excitations ~104 (scratch/gate_count_match.py; the
+# policy-chosen ratio in earlier runs was ~14, uniform-over-pool ~18, so L=128 sits
+# between). Compare by cx_count in results.csv, not by L.
+defaults:
+  - override /molecule: n2
+  - override /model: gpt2_features
+
+model:
+  size: matched
+
+molecule:
+  geometry:
+    bond_length: 1.6
+  symmetry: true
+
+exp_tag: acc-new-gpt2-small-n2-r1p60-s${trainer.seed}
+ngates: 8
+operator_pool:
+  spec: excitation
+  params: [0.39269908169872414]   # pi/8
+  dedup_excitations: true
+wandb:
+  project: ${project.name}
+  name: ${exp_tag}
+  dir: ${output}
+  group: accuracy-dec2026
+  tags: ['accuracy', 'new', 'gpt2_small', 'n2']
+trainer:
+  max_iters: 100
+  num_samples: 10
+  batch_size: 10
+  warmup_size: 10
+  buffer_size: 10
+  step_per_epoch: 15      # half of the usual 30: fresh samples more often
+  load_checkpoint: false
+  checkpoint_every_n_iters: 50
+  precision: 32-true
+  loss:
+    clip_grpo_low: 0.33    # log-symmetric [0.67, 1.5] (default [0.8, 1.28])
+    clip_grpo_high: 0.5
+    clip_winner: true
+  temperature_scheduler:
+    start: 1.0
+    delta: 0.0
+  optimizer:
+    lr: 4e-5             # 2x the N2-sweep best (2e-5), pairs with half the steps
+sampler:
+  shots: 10_000
+qsci:
+  coverage: 0.25
+  max_dim: 2000
+  min_dim: 50

@@ -30,10 +30,20 @@ class Loss(ABC):
             )
 
 class GroupRelativeLoss(Loss):
-    def __init__(self, clip_low: float = 0.2, clip_high: float = 0.28):
+    def __init__(self, clip_low: float = 0.2, clip_high: float = 0.28, clip_winner: bool = False):
         self.required_keys = {"gate_seqs", "energies", "old_log_probs"}
         self.clip_low = clip_low
         self.clip_high = clip_high
+        self.clip_winner = clip_winner   # CLAUDE
+
+    # CLAUDE: the winner term -log p(best) treated as a sample with advantage +1 and
+    # clipped like the group term (Lukas, 2026-12-17). Once the best circuit has become
+    # (1+clip_high) times more likely than at sampling time, its gradient stops, so
+    # copying the winner is capped per epoch like learning from the ranking.
+    # ratio: per-gate (GRPO) or per-sequence (GSPO) p_new / p_old of the winner.
+    def clipped_winner_term(self, ratio):
+        clipped = torch.clamp(ratio, 1. - self.clip_low, 1. + self.clip_high)
+        return -torch.minimum(ratio, clipped).mean()
 
     
     @abstractmethod
@@ -46,8 +56,8 @@ class GroupRelativeLoss(Loss):
 
 class GRPOLoss(GroupRelativeLoss):
     """Generalized-RPO / clipped-PPO variant used in the original code."""
-    def __init__(self, clip_low: float = 0.2, clip_high: float = 0.28):
-        super().__init__(clip_low, clip_high)
+    def __init__(self, clip_low: float = 0.2, clip_high: float = 0.28, clip_winner: bool = False):   # CLAUDE
+        super().__init__(clip_low, clip_high, clip_winner)
 
     def __call__(self, gate_logits, context):
         """
@@ -62,10 +72,13 @@ class GRPOLoss(GroupRelativeLoss):
         win_id = torch.argmin(context["energies"])
         log_prob_mean_win = torch.mean(current_log_probs[win_id])
         loss = -log_prob_mean_win
+        if self.clip_winner:   # CLAUDE
+            loss = self.clipped_winner_term(
+                torch.exp(current_log_probs[win_id] - context["old_log_probs"][win_id]))
 
         # If all the generated circuits are identical, we use the inverse log probability as the loss.
         if torch.std(context["energies"]) == 0:
-            return -log_prob_mean_win
+            return loss   # CLAUDE: was -log_prob_mean_win (identical when clip_winner is off)
 
         advantages = self.calc_advantage(context["energies"])
         old_log_probs = context["old_log_probs"]
@@ -79,8 +92,8 @@ class GRPOLoss(GroupRelativeLoss):
 
 
 class GSPOLoss(GroupRelativeLoss):
-    def __init__(self, clip_low: float = 0.2, clip_high: float = 0.28):
-        super().__init__(clip_low, clip_high)
+    def __init__(self, clip_low: float = 0.2, clip_high: float = 0.28, clip_winner: bool = False):   # CLAUDE
+        super().__init__(clip_low, clip_high, clip_winner)
 
     def __call__(self, gate_logits, context):
         self.validate_context(context)
@@ -91,6 +104,11 @@ class GSPOLoss(GroupRelativeLoss):
         win_id = torch.argmin(context["energies"])
         log_prob_mean_win = torch.mean(current_token_log_probs[win_id])
         loss = -log_prob_mean_win
+        if self.clip_winner:   # CLAUDE: sequence-level ratio, as in GSPO's group term
+            seq_len = context["gate_seqs"].shape[1]
+            old_win = context["old_log_probs"][win_id].sum()
+            loss = self.clipped_winner_term(
+                torch.exp((current_seq_log_probs[win_id] - old_win) / seq_len))
 
         # If all the generated circuits are identical, we use the inverse log probability as the loss.
         if torch.std(context["energies"]) == 0:

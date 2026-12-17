@@ -18,3 +18,4 @@ nelecas: 8
 norbcas: 6
 spin: 0
 charge: 0
+symmetry: false   # true: PySCF point-group symmetry, target = lowest singlet in the HF irrep (molecule.py)

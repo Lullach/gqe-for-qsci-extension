@@ -407,7 +407,9 @@ class TrainPipeline(pl.LightningModule):
         rows.sort(key=lambda r: r["x"])
 
         def err_mha(r):   # |policy - CASCI| in milli-Hartree
-            return abs(r["energy"] - r["casci"]) * 1000.0 if r["casci"] is not None else None
+            # CLAUDE: no abs(): it hid the negative errors that signalled a wrong
+            # target. _check_variational now stops any run that would produce one.
+            return (r["energy"] - r["casci"]) * 1000.0 if r["casci"] is not None else None
 
         # Everything logged in ONE run.log so it lands on a single step with epoch.
         payload = {"epoch": int(self.current_epoch)}
@@ -491,9 +493,42 @@ class TrainPipeline(pl.LightningModule):
         return qsci_result
 
     # CLAUDE
+    def _check_variational(self, qsci_result, energies, tol: float = 1e-6):
+        """
+        Stop the run if any QSCI energy lies below the CASCI reference.
+
+        A subspace energy is variational: it can never go below the exact energy
+        of the state it targets. Below the reference therefore means QSCI and the
+        reference target DIFFERENT states (e.g. a triplet below the singlet, as on
+        BeO 2.50 / BN / C2 before symmetry=True), and the run's numbers are
+        meaningless. Lukas's call (2026-12-17): fail hard rather than spend HPC
+        points on it. tol absorbs diagonalizer noise. `raise`, not `assert`, so it
+        survives python -O. Skipped when R-CASCI is not among the references.
+        """
+        refs = self.metric_logger.reference_energies or {}
+        e_ref = refs.get("R-CASCI")
+        if e_ref is None:
+            return
+        found = [("sample", float(energies.min()))]
+        if qsci_result.local_refined is not None:
+            found.append(("local-refined", float(qsci_result.local_refined.energy)))
+        if qsci_result.global_refined is not None:
+            found.append(("global-refined", float(qsci_result.global_refined.energy)))
+        for stage, e in found:
+            if e < float(e_ref) - tol:
+                where = self.current_bundle.name if self.multi_molecule else "target"
+                raise RuntimeError(
+                    f"{where}: {stage} QSCI energy {e:.8f} is "
+                    f"{(float(e_ref) - e) * 1000:.3f} mHa below the CASCI reference "
+                    f"{float(e_ref):.8f}. QSCI and the reference target different "
+                    "states; the run is meaningless. Check molecule.symmetry."
+                )
+
+    # CLAUDE
     def _update_bests(self, qsci_result, energies):
         """Update the best-so-far trackers for the CURRENT molecule (keyed so
         molecules never compare energies against each other)."""
+        self._check_variational(qsci_result, energies)
         best = self._best.setdefault(
             self._tracker_key, {"sample": None, "local": None, "global": None}
         )

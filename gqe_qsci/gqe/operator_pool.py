@@ -611,10 +611,42 @@ class UCCSDBasedPool(OperatorPool, ABC):
         return indices
 
     # CLAUDE
+    def _check_irrep_preserving(self, screened_indices) -> None:
+        """
+        Raise if any screened excitation changes the irrep of a determinant.
+
+        In a symmetry-adapted basis an excitation on spatial orbitals {i, j, a, b}
+        changes a determinant's irrep by orbsym[i] ^ orbsym[j] ^ orbsym[a] ^
+        orbsym[b] (abelian group, so XOR). CCSD amplitudes of irrep-changing
+        excitations are exactly zero, so after screening this should be 0 for every
+        pool member. It is what keeps every post-selected circuit sample in the HF
+        irrep, i.e. what makes QSCI target the same state as compute_casci.
+        Checked here once per pool instead of filtering every batch. Does NOT cover
+        params overrides of the angle (those keep membership) nor the pointer,
+        whose excitations are built later from arbitrary orbitals.
+        """
+        orbsym = self.molecule.active_orbsym
+        bad = []
+        for idx in screened_indices:
+            sym = 0
+            for so in idx:
+                sym ^= int(orbsym[so // 2])
+            if sym != 0:
+                bad.append(idx)
+        if bad:
+            raise ValueError(
+                f"{len(bad)} pool excitation(s) change the irrep, e.g. {bad[:3]}; "
+                "the CCSD screening threshold lets through amplitudes that "
+                "symmetry says are zero"
+            )
+
+    # CLAUDE
     def make_uccsd_ansatz(self, threshold: float, dedup_excitations: bool = False):
         screened_indices = self.generate_excitations(
             threshold=threshold, dedup_excitations=dedup_excitations
         )
+        if getattr(self.molecule, "symmetry", False):
+            self._check_irrep_preserving(screened_indices)
         geometry_lines = [f"{atom_type} {coords[0]} {coords[1]} {coords[2]}" for atom_type, coords in self.molecule.geometry]
         geometry_str = "\n".join(geometry_lines)
         tq_molecule = tq.Molecule(
