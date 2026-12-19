@@ -10,6 +10,9 @@ class QSCISampleResult:
     subspace_dim: int
     cx_count: int | None
     total_gates: int | None
+    # CLAUDE (2026-12-19) cx of the efficient design (qubit excitations only);
+    # cx_count is then the Pauli-evolution circuit's
+    cx_count_efficient: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

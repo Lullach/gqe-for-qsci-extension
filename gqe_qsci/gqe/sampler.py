@@ -52,6 +52,14 @@ class Sampler:
         # allgather pickles regardless of rank count.
         use_mpi = self.mpi and cudaq.mpi.is_initialized()
 
+        # CLAUDE (2026-12-19): qubit-excitation pools run the efficient circuit
+        # (efficient_kernel below) from the pool indices; every other pool runs
+        # exp_pauli per Pauli term from the operators, as before.
+        if getattr(pool, "efficient_circuit", False):
+            sample_row = lambda row, **kw: self.sample_efficient(row, **kw)
+        else:
+            sample_row = lambda row, **kw: self.sample_state([pool[j] for j in row], **kw)
+
         if use_mpi:
             rank = cudaq.mpi.rank()  
             numRanks = cudaq.mpi.num_ranks()  
@@ -61,19 +69,17 @@ class Sampler:
             start = rank * elements_per_rank + min(rank, remainder)  
             end = start + elements_per_rank + (1 if rank < remainder else 0)  
 
-            res = [  
-                self.sample_state([pool[j] for j in row],   
-                                shots_count=self.shots_count,  
-                                qpu_id=i % self.numQPUs)  
-                for i, row in enumerate(idx_output[start:end])  
-            ]  
+            res = [
+                sample_row(row, shots_count=self.shots_count,
+                           qpu_id=i % self.numQPUs)
+                for i, row in enumerate(idx_output[start:end])
+            ]
         else:  
-            res = [  
-                self.sample_state([pool[j] for j in row],  
-                                shots_count=self.shots_count,  
-                                qpu_id=i % self.numQPUs)  
-                for i, row in enumerate(idx_output)  
-            ]  
+            res = [
+                sample_row(row, shots_count=self.shots_count,
+                           qpu_id=i % self.numQPUs)
+                for i, row in enumerate(idx_output)
+            ]
 
         # Handle async results if using MPI
         if self.mpi and isinstance(res[0], tuple) and len(res[0]) == 2:
@@ -133,6 +139,69 @@ class Sampler:
                               shots_count=shots_count)
 
     
+    # CLAUDE (2026-12-19)
+    def sample_efficient(self, row, shots_count, **kwargs):
+        """Sample one circuit of a qubit-excitation pool with efficient_kernel.
+        Each pool index becomes (i, j, a, b, phi) via pool.efficient_gate();
+        identity entries are skipped. Same return types as sample_state()."""
+        quads, phis = [], []
+        for j in row:
+            gate = self.pool.efficient_gate(int(j))
+            if gate is None:
+                continue
+            quads += [int(v) for v in gate[:4]]
+            phis.append(float(gate[4]))
+        args = (self.pool.n_qubits, self.pool.n_electrons, quads, phis)
+        if self.mpi:
+            handle = cudaq.sample_async(self.efficient_kernel, *args,
+                                        shots_count=shots_count,
+                                        qpu_id=kwargs['qpu_id'])
+            return handle, lambda res: res.get()
+        return cudaq.sample(self.efficient_kernel, *args, shots_count=shots_count)
+
+    # CLAUDE (2026-12-19)
+    # Efficient circuit for qubit excitations. A qubit double excitation only
+    # rotates |i j a b> = |1100> <-> |0011> and leaves the other 14 patterns of
+    # those qubits alone, so instead of one exp_pauli per Pauli term:
+    #   1. CNOT(i->j), CNOT(a->b), CNOT(a->i) map |1100> -> |1000> and
+    #      |0011> -> |1010>: two states differing only in qubit a, with
+    #      i = 1, j = 0, b = 0 in both (and no other pattern maps there).
+    #   2. Ry(phi) on a, controlled on i = 1, j = 0, b = 0 (X on j, b around it).
+    #   3. Undo step 1.
+    # A single (j = b = -1) is the same with one CNOT(a->i) and a C-Ry.
+    # The cudaq simulator applies the controlled Ry as one operation (~10x faster
+    # than the 8 exp_pauli terms). Checked against the exp_pauli kernel:
+    # scratch/check_efficient_sampler.py.
+    @cudaq.kernel
+    def efficient_kernel(n_qubits: int, n_electrons: int, quads: list[int],
+                         phis: list[float]):
+        q = cudaq.qvector(n_qubits)
+
+        for e in range(n_electrons):
+            x(q[e])
+
+        for g in range(len(phis)):
+            i = quads[4 * g]
+            j = quads[4 * g + 1]
+            a = quads[4 * g + 2]
+            b = quads[4 * g + 3]
+            if j < 0:
+                x.ctrl(q[a], q[i])
+                ry.ctrl(phis[g], q[i], q[a])
+                x.ctrl(q[a], q[i])
+            else:
+                x.ctrl(q[i], q[j])
+                x.ctrl(q[a], q[b])
+                x.ctrl(q[a], q[i])
+                x(q[j])
+                x(q[b])
+                ry.ctrl(phis[g], [q[i], q[j], q[b]], q[a])
+                x(q[j])
+                x(q[b])
+                x.ctrl(q[a], q[i])
+                x.ctrl(q[a], q[b])
+                x.ctrl(q[i], q[j])
+
     # Kernel that applies the selected operators
     @cudaq.kernel
     def kernel(n_qubits: int, n_electrons: int, coeffs: list[float], words: list[cudaq.pauli_word]):

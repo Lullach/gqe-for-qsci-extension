@@ -764,6 +764,7 @@ class ExcitationPool(UCCSDBasedPool):
         threshold: float =1e-8,
         dedup_excitations: bool = False,
         ccsd_screening: bool = True,
+        remove_z_ladder: bool = False,
     ):
         # NOTE: previously called super().__init__(molecule, params), silently
         # dropping `threshold` and falling back to the 1e-8 default — so the
@@ -772,17 +773,45 @@ class ExcitationPool(UCCSDBasedPool):
             molecule, params, threshold=threshold,
             dedup_excitations=dedup_excitations,
             ccsd_screening=ccsd_screening,
+            remove_z_ladder=remove_z_ladder,
         )
 
     def get_vocab_size(self):
         return len(self.pool)
 
     # CLAUDE
-    def build_operator_pool(self, threshold, dedup_excitations=False, ccsd_screening=True):
+    def build_operator_pool(self, threshold, dedup_excitations=False, ccsd_screening=True,
+                            remove_z_ladder=False):
         # This pool is full-generator by definition, so make_excitation_operator()
         # builds full generators too. Set before any early return.
-        self._remove_z_ladder = False
+        #
+        # CLAUDE (2026-12-18) remove_z_ladder=True gives QUBIT excitations
+        # (spec: qubit_excitation): every Pauli string of the generator, each with
+        # its own JW coefficient, but with the Jordan-Wigner Z's removed.
+        # Why that is still the right gate for QSCI:
+        #  - All strings of one excitation carry the SAME Z set (the parity of the
+        #    qubits the JW strings pass over); the excitation's own qubits carry
+        #    only X/Y. So removing the Z's turns the generator into
+        #    (+/-) (sigma+_a ... sigma-_i - h.c.), the same rotation without the
+        #    fermionic sign. It still conserves N_alpha and N_beta: the X/Y terms
+        #    cancel exactly on |11>/|00> patterns, unlike a single fragment.
+        #  - The dropped sign only changes relative phases of amplitudes. QSCI uses
+        #    which determinants appear and re-diagonalizes, so the support is what
+        #    matters (scratch/check_qubit_excitation.py checks support and electron
+        #    number against the fermionic generator).
+        #  - Without the Z ladders a double is 8 weight-4 strings (48 CNOT run term
+        #    by term, ~13 with the efficient circuit of Yordanov et al. 2020)
+        #    instead of ~104 compiled CNOTs.
+        # make_excitation_operator() reads _remove_z_ladder, so pointer-built
+        # gates get the same treatment.
+        self._remove_z_ladder = bool(remove_z_ladder)
         self._only_use_first_pauli = False
+        # CLAUDE (2026-12-19): qubit excitations are run with the efficient
+        # circuit (Sampler.efficient_kernel, see efficient_gate()) instead of one
+        # exp_pauli per Pauli term. Same unitary, ~10x faster to simulate,
+        # far fewer CNOTs. The fermionic pool keeps exp_pauli.
+        self.efficient_circuit = bool(remove_z_ladder)
+        self._efficient_cache = {}
 
         if not ccsd_screening:      # see PauliEvolutionPool for the rationale
             self._pool_amplitudes = [0.0]
@@ -812,7 +841,13 @@ class ExcitationPool(UCCSDBasedPool):
                 # Never affected a result: no experiment config selects
                 # spec: excitation; everything so far used PauliEvolutionPool.
                 # See hpc/check_excitation_coeffs.py.
-                term = convert_pauli_to_cudaq_spin(p) * p._coeff
+                # CLAUDE: read the coefficient BEFORE stripping Z's (the stripped
+                # dict has no _coeff), as in make_excitation_operator().
+                weight = p._coeff
+                word = p
+                if remove_z_ladder:
+                    word = {k: v for k, v in p.items() if v.lower() != 'z'}
+                term = convert_pauli_to_cudaq_spin(word) * weight
                 operator = term if operator is None else (operator + term)
             if self.params is None:
                 operator_pool.append(coeff * cudaq.SpinOperator(operator))
@@ -822,10 +857,106 @@ class ExcitationPool(UCCSDBasedPool):
                     operator_pool.append(p * cudaq.SpinOperator(operator))
                     self._pool_amplitudes.append(float(p))
         return operator_pool
-    
+
+    # CLAUDE (2026-12-19)
+    # Gates of the efficient circuit (Sampler.efficient_kernel), compiled to
+    # CNOT + one-qubit gates. A k-fold controlled Ry costs 2^k CNOTs and 2^k Ry
+    # (Gray-code decomposition), so:
+    #   single: CNOT, C-Ry (2 cx + 2 ry), CNOT                     -> 4 cx
+    #   double: 3 CNOT, 2 X, CCC-Ry (8 cx + 8 ry), 2 X, 3 CNOT     -> 14 cx
+    # Yordanov et al. (2020) reach 2 and 13 with hand-optimized circuits.
+    EFFICIENT_GATE_COUNTS = {
+        1: Counter({"cx": 4, "ry": 2, "total": 6}),
+        2: Counter({"cx": 14, "x": 4, "ry": 8, "total": 26}),
+    }
+
+    # CLAUDE (2026-12-19)
+    def efficient_gate(self, k: int):
+        """
+        The two-state rotation that qubit-excitation operator k performs, as
+        (i, j, a, b, phi) for Sampler.efficient_kernel; j = b = -1 for a single;
+        None for an operator that acts as the identity (pool index 0).
+
+        Read off the operator itself, not off the excitation indices: apply its
+        Pauli terms (exp(i c P) each, as the exp_pauli kernel does; they commute)
+        to its 2 or 4 qubits and find the single pair of occupation patterns it
+        rotates, |i j = 1, a b = 0> <-> |i j = 0, a b = 1>. phi is the Ry angle,
+        sin(phi/2) = <i j = 0, a b = 1| U |i j = 1, a b = 0>. Raises if the
+        operator is not exactly such a rotation (identity on every other
+        pattern), so a wrong pool can never be run with the wrong gate.
+        """
+        if k in self._efficient_cache:
+            return self._efficient_cache[k]
+        terms = [(float(t.evaluate_coefficient().real), t.get_pauli_word(self.n_qubits))
+                 for t in self.pool[k]]
+        qubits = sorted({q for _, w in terms for q, ch in enumerate(w) if ch in "XY"})
+        if not qubits:
+            self._efficient_cache[k] = None
+            return None
+        m = len(qubits)
+        if m not in (2, 4) or any(ch == "Z" for _, w in terms for ch in w):
+            raise ValueError(f"operator {k} on qubits {qubits} is not a qubit excitation")
+
+        # Local unitary on `qubits`; basis index bit t = occupation of qubits[t].
+        paulis = {"I": numpy.eye(2), "X": numpy.array([[0, 1], [1, 0]]),
+                  "Y": numpy.array([[0, -1j], [1j, 0]])}
+        u = numpy.eye(2 ** m, dtype=complex)
+        for c, w in terms:
+            p = numpy.array([[1.0]])
+            for q in reversed(qubits):                   # kron: last factor = bit 0
+                p = numpy.kron(p, paulis[w[q]])
+            u = (numpy.cos(c) * numpy.eye(2 ** m) + 1j * numpy.sin(c) * p) @ u
+
+        # Exactly one pair of patterns may be mixed; everything else is untouched.
+        off = numpy.abs(u - numpy.diag(numpy.diag(u))) > 1e-12
+        rows, cols = numpy.nonzero(off)
+        pair = sorted(set(rows) | set(cols))
+        if len(pair) != 2:
+            raise ValueError(f"operator {k}: mixes {len(pair)} patterns, expected 2")
+        s1, s2 = pair
+        bits1 = [qubits[t] for t in range(m) if (s1 >> t) & 1]
+        bits2 = [qubits[t] for t in range(m) if (s2 >> t) & 1]
+        if len(bits1) != m // 2 or len(bits2) != m // 2 or set(bits1) & set(bits2):
+            raise ValueError(f"operator {k}: rotated patterns {s1:b}/{s2:b} do not "
+                             "move m/2 electrons")
+        r = u[s2, s1]
+        c = numpy.sqrt(max(0.0, 1.0 - float(r.real) ** 2))
+        expect = numpy.eye(2 ** m, dtype=complex)
+        expect[s1, s1] = expect[s2, s2] = c
+        expect[s2, s1], expect[s1, s2] = r.real, -r.real
+        err = float(numpy.abs(u - expect).max())
+        if abs(r.imag) > 1e-12 or err > 1e-10:
+            raise ValueError(f"operator {k}: not a real two-state rotation (err {err:.1e})")
+
+        phi = 2.0 * float(numpy.arcsin(r.real))
+        if m == 2:
+            gate = (bits1[0], -1, bits2[0], -1, phi)
+        else:
+            gate = (bits1[0], bits1[1], bits2[0], bits2[1], phi)
+        self._efficient_cache[k] = gate
+        return gate
+
+    # CLAUDE (2026-12-19) reporting only: the Pauli-evolution circuit, one
+    # exp(i c P) per word, whatever efficient_circuit says. results.csv reports
+    # this as cx_count and get_gate_count's efficient-design cx as
+    # cx_count_efficient. get_gate_count itself is unchanged (operator features
+    # read it).
+    def get_pauli_gate_count(self, seq: list[int]) -> Counter:
+        counts = Counter()
+        for i in seq:
+            for term in self.pool[i]:
+                counts.update(get_pauli_evolution_gate_count(term.get_pauli_word(self.n_qubits)))
+        return counts
+
+    # CLAUDE (2026-12-19: efficient-circuit counts for qubit excitations)
     def get_gate_count(self, seq: list[int]) -> Counter:
         counts = Counter()
         for i in seq:
+            if getattr(self, "efficient_circuit", False):
+                gate = self.efficient_gate(i)
+                if gate is not None:
+                    counts.update(self.EFFICIENT_GATE_COUNTS[1 if gate[1] < 0 else 2])
+                continue
             operator = self.pool[i]
             for term in operator:
                 count = get_pauli_evolution_gate_count(term.get_pauli_word(self.n_qubits))

@@ -70,7 +70,13 @@ class QSCIPipeline:
         samples = []
         sci_states = []
         for seq, counts in zip(states["idx"].tolist(), sampled_counts):
-            circuit_gate_numbers = self.operator_pool.get_gate_count(seq)
+            # CLAUDE (2026-12-19) report the Pauli-evolution circuit, plus the
+            # efficient design's cx for qubit-excitation pools
+            pauli_count = getattr(self.operator_pool, "get_pauli_gate_count", None)
+            efficient = getattr(self.operator_pool, "efficient_circuit", False)
+            circuit_gate_numbers = (pauli_count or self.operator_pool.get_gate_count)(seq)
+            cx_efficient = (self.operator_pool.get_gate_count(seq).get("cx", 0)
+                            if efficient else None)
             subspace = DeterminantSubspace.from_cudaq_sample_result(counts)
             valid_subspace = subspace.post_select_by_nelec(self.nelec)
             #print(subspace.determinants)
@@ -89,6 +95,7 @@ class QSCIPipeline:
                     subspace_dim=enlarged_subspace.ndet,
                     cx_count=circuit_gate_numbers.get("cx", 0),
                     total_gates=circuit_gate_numbers.get("total", 0),
+                    cx_count_efficient=cx_efficient,
                 )
             )
         

@@ -48,9 +48,113 @@ def circuit_terms(sampler, seq):
     return coeffs, words
 
 
-def numpy_statevector(n_qubits, n_electrons, coeffs, words):
+# CLAUDE (2026-12-19) runtime only, same unitary as the reference below.
+# The reference applies each Pauli word as several full passes over the 2^n
+# state plus int64 temporaries (parity loop, fancy-index gather): at 24 qubits
+# that was 99% of a training epoch (py-spy). Here the state is a tensor of
+# shape (2,)*n (axis n-1-q = qubit q, little endian as before) and
+#   * X/Y on qubit q   = np.flip along its axis (a view, no index array),
+#   * the Z/Y signs    = a small table over the operator's qubits, broadcast,
+#   * consecutive words with the SAME X mask that commute pairwise are merged:
+#     A = sum_k theta_k P_k maps |b> -> D(b)|b^x>, so A^2 = |D|^2 is diagonal and
+#     exp(iA) psi = cos|D| psi + i flip(D sin|D|/|D| psi)   (exact).
+#     The words of one qubit or fermionic excitation all qualify, so an
+#     excitation costs 3 passes instead of ~10 per word. Words that do not
+#     commute are applied one at a time, as the kernel does.
+# Checked against numpy_statevector_reference: scratch/bench_numpy_sampler.py.
+
+def _word_masks(word):
+    xmask = zmask = ny = 0
+    for q, ch in enumerate(word):
+        if ch in "XY":
+            xmask |= 1 << q
+        if ch in "ZY":
+            zmask |= 1 << q
+        ny += ch == "Y"
+    return xmask, zmask, ny
+
+
+def _merge_runs(coeffs, words, groups):
+    """Split each operator's words into runs that share the X mask and commute
+    pairwise; returns a list of runs [(theta, xmask, zmask, ny), ...]."""
+    runs, start = [], 0
+    for size in (groups if groups is not None else [1] * len(words)):
+        run = []
+        for theta, word in zip(coeffs[start:start + size], words[start:start + size]):
+            t = (theta,) + _word_masks(word)
+            # same X mask: P_k, P_l commute iff popcount(x & (z_k ^ z_l)) is even
+            if run and t[1] == run[0][1] and all(
+                    bin(t[1] & (t[2] ^ r[2])).count("1") % 2 == 0 for r in run):
+                run.append(t)
+            else:
+                if run:
+                    runs.append(run)
+                run = [t]
+        if run:
+            runs.append(run)
+        start += size
+    return runs
+
+
+def _apply_run(psi_t, tmp_t, n, run):
+    xmask = run[0][1]
+    support = 0
+    for _, x, z, _ in run:
+        support |= x | z
+    shape = [1] * n
+    bit = {}
+    for q in range(n):
+        if (support >> q) & 1:
+            shape[n - 1 - q] = 2
+            s = [1] * n
+            s[n - 1 - q] = 2
+            bit[q] = np.arange(2).reshape(s)
+    d = np.zeros(shape, dtype=np.complex128)
+    for theta, _, z, ny in run:
+        sign = np.ones([1] * n)
+        for q in bit:
+            if (z >> q) & 1:
+                sign = sign * (1 - 2 * bit[q])
+        d = d + theta * (1j ** ny) * sign
+    r = np.abs(d)
+    safe = np.where(r > 0, r, 1.0)
+    fac = np.where(r > 0, 1j * d * np.sin(r) / safe, 0.0).astype(psi_t.dtype)
+    np.multiply(psi_t, fac, out=tmp_t)
+    np.multiply(psi_t, np.cos(r).astype(psi_t.real.dtype), out=psi_t)
+    xaxes = tuple(n - 1 - q for q in range(n) if (xmask >> q) & 1)
+    psi_t += np.flip(tmp_t, xaxes) if xaxes else tmp_t
+
+
+def numpy_statevector(n_qubits, n_electrons, coeffs, words, groups=None,
+                      dtype=np.complex128):
     """The sampler's kernel: X on the first n_electrons qubits, then
-    exp(i theta P) for each Pauli word. Little endian, as cudaq.get_state."""
+    exp(i theta P) for each Pauli word. Little endian, as cudaq.get_state.
+    groups: number of words per pool operator (from circuit_groups), so the
+    words of one operator can be merged; None treats every word alone."""
+    psi = np.zeros(2 ** n_qubits, dtype=dtype)
+    psi[sum(1 << i for i in range(n_electrons))] = 1.0
+    psi_t = psi.reshape([2] * n_qubits)
+    tmp_t = np.empty_like(psi_t)
+    for run in _merge_runs(coeffs, words, groups):
+        _apply_run(psi_t, tmp_t, n_qubits, run)
+    return psi
+
+
+def circuit_groups(sampler, seq):
+    """circuit_terms plus the number of words each pool operator contributed."""
+    coeffs, words, groups = [], [], []
+    for op in [sampler.pool[j] for j in seq]:
+        c = [c.real for c in sampler.term_coefficients(op)]
+        coeffs += c
+        words += [term.get_pauli_word(sampler.pool.n_qubits) for term in op]
+        groups.append(len(c))
+    return coeffs, words, groups
+
+
+def numpy_statevector_reference(n_qubits, n_electrons, coeffs, words):
+    """The original simulator, kept as the reference the fast one is checked
+    against. X on the first n_electrons qubits, then exp(i theta P) for each
+    Pauli word. Little endian, as cudaq.get_state."""
     dim = 2 ** n_qubits
     idx = np.arange(dim, dtype=np.int64)
     psi = np.zeros(dim, dtype=np.complex128)
@@ -88,11 +192,15 @@ def numpy_statevector(n_qubits, n_electrons, coeffs, words):
 def sample_counts(sampler, seq, shots, rng):
     """cudaq-compatible {bitstring: count}, qubit 0 first as cudaq.sample
     prints it."""
-    coeffs, words = circuit_terms(sampler, seq)
+    coeffs, words, groups = circuit_groups(sampler, seq)       # CLAUDE (2026-12-19)
     n_qubits, n_electrons = sampler.pool.n_qubits, sampler.pool.n_electrons
 
-    psi = numpy_statevector(n_qubits, n_electrons, coeffs, words)
-    p = np.abs(psi) ** 2
+    # CLAUDE (2026-12-19) complex64: probabilities change by <1e-6, far below
+    # the 1/shots resolution (scratch/bench_numpy_sampler.py); float64 for the
+    # multinomial, whose pvals must sum to 1 within float64 rounding
+    psi = numpy_statevector(n_qubits, n_electrons, coeffs, words, groups,
+                            dtype=np.complex64)
+    p = np.abs(psi).astype(np.float64) ** 2
     p /= p.sum()
     support = np.flatnonzero(p > 1e-16)
     draws = rng.multinomial(shots, p[support])

@@ -42,6 +42,7 @@ COLUMNS = [
     "energy", "R-CASCI", "R-CCSD",
     "subspace_dim", "num_sampled_basis", "num_symmetry_preserving_basis",
     "cx_count", "total_gates", "seq",
+    "cx_count_efficient",   # CLAUDE (2026-12-19) last, so older files' layout is a prefix
 ]
 # Files written between 2026-09-30 and 10-05 also carry tail_weight,
 # boundary_mha and pt2_mha (subspace-size indicators, removed; see git tag
@@ -147,7 +148,8 @@ class ResultsWriter:
                         for name in ("energy", "subspace_dim",
                                      "num_sampled_basis",
                                      "num_symmetry_preserving_basis",
-                                     "cx_count", "total_gates"):
+                                     "cx_count", "total_gates",
+                                     "cx_count_efficient"):
                             # getattr: objects restored from checkpoints written
                             # before a field existed simply lack it
                             row[name] = getattr(s, name, None)

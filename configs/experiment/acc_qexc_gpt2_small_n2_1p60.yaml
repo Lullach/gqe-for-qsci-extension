@@ -1,0 +1,64 @@
+# @package _global_
+# QUBIT EXCITATIONS at pi/8 (spec: qubit_excitation, added 2026-12-18), N2 1.60 A.
+# Copy of acc_new_gpt2_small_n2_1p60 with ONE change: the pool's gates drop the
+# Jordan-Wigner Z ladders. Same CCSD-screened membership, same pi/8, same L = 8,
+# same everything else, so this isolates the gate form.
+#
+# Expectation from the construction (scratch/check_qubit_excitation.py): every
+# gate has exactly the same support and magnitudes on every basis state as the
+# fermionic excitation and conserves (N_alpha, N_beta); only relative signs
+# differ. So energies should match acc_new within seed noise (signs can change
+# interference between two paths to one determinant). Since 2026-12-19 the
+# sampler runs these gates with the efficient circuit (Sampler.efficient_kernel):
+# cx_count is 14 per double / 4 per single, against 80 median per fermionic
+# double, and simulation is ~10x faster. Compare by cx_count in results.csv.
+# Claude-written core change; teach-back pending (project_teachback_deferred).
+defaults:
+  - override /molecule: n2
+  - override /model: gpt2_features
+
+model:
+  size: matched
+
+molecule:
+  geometry:
+    bond_length: 1.6
+  symmetry: true
+
+exp_tag: acc-qexc-gpt2-small-n2-r1p60-s${trainer.seed}
+ngates: 8
+operator_pool:
+  spec: qubit_excitation
+  params: [0.39269908169872414]   # pi/8
+  dedup_excitations: true
+wandb:
+  project: ${project.name}
+  name: ${exp_tag}
+  dir: ${output}
+  group: accuracy-dec2026
+  tags: ['accuracy', 'qexc', 'gpt2_small', 'n2']
+trainer:
+  max_iters: 100
+  num_samples: 10
+  batch_size: 10
+  warmup_size: 10
+  buffer_size: 10
+  step_per_epoch: 15      # half of the usual 30: fresh samples more often
+  load_checkpoint: false
+  checkpoint_every_n_iters: 50
+  precision: 32-true
+  loss:
+    clip_grpo_low: 0.33    # log-symmetric [0.67, 1.5] (default [0.8, 1.28])
+    clip_grpo_high: 0.5
+    clip_winner: true
+  temperature_scheduler:
+    start: 1.0
+    delta: 0.0
+  optimizer:
+    lr: 4e-5             # 2x the N2-sweep best (2e-5), pairs with half the steps
+sampler:
+  shots: 10_000
+qsci:
+  coverage: 0.25
+  max_dim: 2000
+  min_dim: 50

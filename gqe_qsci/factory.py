@@ -173,6 +173,20 @@ class Factory:
                     dedup_excitations=dedup,
                     ccsd_screening=screening,
                 )
+            case "qubit_excitation":
+                # CLAUDE (2026-12-18): full excitation generators without the JW
+                # Z ladders (see ExcitationPool.build_operator_pool). A separate
+                # spec, not cfg.operator_pool.remove_z_ladder, because that key
+                # defaults to true in default.yaml and would silently change
+                # every existing spec: excitation config.
+                return ExcitationPool(
+                    molecule,
+                    params=cfg.operator_pool.params,
+                    threshold=cfg.operator_pool.ccsd_threshold,
+                    dedup_excitations=dedup,
+                    ccsd_screening=screening,
+                    remove_z_ladder=True,
+                )
             case _:
                 raise ValueError(f"Unknown operator pool specification: {cfg.operator_pool.spec}")
 
