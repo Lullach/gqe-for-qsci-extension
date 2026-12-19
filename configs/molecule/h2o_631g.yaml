@@ -1,0 +1,20 @@
+# H2O, 6-31G, 8e/12o active space (O 1s frozen) -> 24 qubits, 245,025 determinants.
+# Symmetric stretch at 2.0x the equilibrium O-H length (0.9572 A, angle 104.52 deg):
+# HF weight 0.63 in the exact state, CCSD converges (scratch/feasibility_24q.py).
+# Chemical accuracy needs the top 2,315 determinants by |c| (0.94%);
+# 1.0x: 1,662, 1.5x: 2,633 (scratch/subspace_h2o_631g.py, 2026-12-18).
+# C2v, no degenerate orbitals, so no pi-gauge issue.
+_target_: gqe_qsci.molecule.PySCFMolecule
+geometry:
+  type: custom
+  geometry: [
+    ['O', [0.000000,  0.000000, 0.000000]],
+    ['H', [0.000000,  1.513901, 1.171765]],
+    ['H', [0.000000, -1.513901, 1.171765]],
+  ]
+basis: '6-31g'
+nelecas: 8
+norbcas: 12
+spin: 0
+charge: 0
+symmetry: true

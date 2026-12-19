@@ -1,0 +1,52 @@
+# @package _global_
+# WATER 6-31G (8e,12o), 24 qubits, 2.0x stretch, Dec 2026 gate comparison:
+#   qexc: qubit excitations (no Z ladder, efficient circuit, 14 cx/double), pi/8, L=16 (~220 cx)
+#   frag: first-Pauli fragments (6 cx), CCSD angles, L=36 (~210 cx)
+# CNOT-matched on the efficient design (~5%; measured 214-224 vs 182-192 at L=32). L>=12 needed to reach ~2,300 dets (2^L). Fixed cap 5,000
+# (~2x the 2,315 top-|c| dets chemical accuracy needs). 10k shots kept on purpose:
+# tests whether pi/8 tail weight offsets the sampling limit.
+defaults:
+  - override /molecule: h2o_631g
+  - override /model: gpt2_features
+
+model:
+  size: matched
+
+
+exp_tag: acc-frag-gpt2-small-h2o631g-2p0x-s${trainer.seed}
+ngates: 36
+operator_pool:
+  spec: pauli_evolution
+  params: null                    # CCSD angles
+  dedup_excitations: true
+wandb:
+  project: ${project.name}
+  name: ${exp_tag}
+  dir: ${output}
+  group: accuracy-dec2026
+  tags: ['accuracy', 'frag', 'gpt2_small', 'h2o_631g']
+trainer:
+  max_iters: 100
+  num_samples: 10
+  batch_size: 10
+  warmup_size: 10
+  buffer_size: 10
+  step_per_epoch: 15      # half of the usual 30: fresh samples more often
+  load_checkpoint: false
+  checkpoint_every_n_iters: 50
+  precision: 32-true
+  loss:
+    clip_grpo_low: 0.33    # log-symmetric [0.67, 1.5] (default [0.8, 1.28])
+    clip_grpo_high: 0.5
+    clip_winner: true
+  temperature_scheduler:
+    start: 1.0
+    delta: 0.0
+  optimizer:
+    lr: 4e-5             # 2x the N2-sweep best
+sampler:
+  shots: 10_000
+qsci:
+  coverage: null      # fixed cap: ~2x the 2,315 determinants chemical accuracy needs
+  max_dim: 5000
+  min_dim: 50
